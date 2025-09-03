@@ -7,6 +7,9 @@
 (define-constant ERR_SUBSCRIPTION_EXPIRED (err u105))
 (define-constant ERR_INVALID_AMOUNT (err u106))
 (define-constant ERR_PLAN_NOT_FOUND (err u107))
+(define-constant ERR_INVALID_REFERRAL_CODE (err u108))
+(define-constant ERR_SELF_REFERRAL (err u109))
+(define-constant ERR_REFERRAL_CODE_EXISTS (err u110))
 
 (define-constant PLAN_BASIC u1)
 (define-constant PLAN_PREMIUM u2)
@@ -20,9 +23,14 @@
 (define-constant PREMIUM_DURATION u7776000)
 (define-constant VIP_DURATION u31536000)
 
+(define-constant REFERRAL_DISCOUNT_PERCENT u20)
+(define-constant REFERRAL_REWARD_PERCENT u10)
+
 (define-data-var total-subscribers uint u0)
 (define-data-var contract-balance uint u0)
 (define-data-var auto-renewal-enabled bool true)
+(define-data-var next-referral-id uint u1)
+(define-data-var total-referral-rewards uint u0)
 
 (define-map subscription-plans
   uint
@@ -51,6 +59,36 @@
   {
     total-earned: uint,
     subscriber-count: uint
+  }
+)
+
+(define-map referral-codes
+  uint
+  {
+    referrer: principal,
+    code-hash: (buff 32),
+    referrals-count: uint,
+    total-rewards: uint,
+    created-at: uint
+  }
+)
+
+(define-map user-referral-data
+  principal
+  {
+    referral-code-id: (optional uint),
+    referred-by: (optional principal),
+    total-earned: uint,
+    referrals-made: uint
+  }
+)
+
+(define-map referral-leaderboard
+  uint
+  {
+    user: principal,
+    referrals: uint,
+    rewards: uint
   }
 )
 
@@ -105,6 +143,32 @@
         subscriber-count: (+ (get subscriber-count current-revenue) u1)
       }
     )
+  )
+)
+
+(define-private (calculate-discount (price uint))
+  (/ (* price REFERRAL_DISCOUNT_PERCENT) u100)
+)
+
+(define-private (calculate-referral-reward (price uint))
+  (/ (* price REFERRAL_REWARD_PERCENT) u100)
+)
+
+(define-private (generate-referral-hash (user principal) (timestamp uint))
+  (keccak256 (concat (unwrap-panic (to-consensus-buff? user)) (unwrap-panic (to-consensus-buff? timestamp))))
+)
+
+(define-private (process-referral-reward (referrer principal) (reward-amount uint))
+  (let ((current-data (default-to 
+                        {referral-code-id: none, referred-by: none, total-earned: u0, referrals-made: u0}
+                        (map-get? user-referral-data referrer))))
+    (map-set user-referral-data referrer
+      (merge current-data {
+        total-earned: (+ (get total-earned current-data) reward-amount),
+        referrals-made: (+ (get referrals-made current-data) u1)
+      })
+    )
+    (var-set total-referral-rewards (+ (var-get total-referral-rewards) reward-amount))
   )
 )
 
@@ -171,6 +235,98 @@
       plan-id: plan-id,
       expires-at: (+ current-time plan-duration),
       auto-renew: auto-renew
+    })
+  )
+)
+
+(define-public (subscribe-with-referral (plan-id uint) (auto-renew bool) (referral-code-id uint))
+  (let ((plan-price (get-plan-price plan-id))
+        (plan-duration (get-plan-duration plan-id))
+        (current-time (get-block-time))
+        (existing-subscription (map-get? user-subscriptions tx-sender))
+        (referral-code (unwrap! (map-get? referral-codes referral-code-id) ERR_INVALID_REFERRAL_CODE))
+        (referrer (get referrer referral-code))
+        (discount (calculate-discount plan-price))
+        (discounted-price (- plan-price discount))
+        (referral-reward (calculate-referral-reward plan-price)))
+    
+    (asserts! (is-valid-plan plan-id) ERR_INVALID_PLAN)
+    (asserts! (is-none existing-subscription) ERR_ALREADY_SUBSCRIBED)
+    (asserts! (> plan-price u0) ERR_INVALID_AMOUNT)
+    (asserts! (not (is-eq tx-sender referrer)) ERR_SELF_REFERRAL)
+    
+    (try! (stx-transfer? discounted-price tx-sender (as-contract tx-sender)))
+    (try! (as-contract (stx-transfer? referral-reward tx-sender referrer)))
+    
+    (map-set user-subscriptions tx-sender
+      {
+        plan-id: plan-id,
+        start-time: current-time,
+        end-time: (+ current-time plan-duration),
+        auto-renew: auto-renew,
+        total-renewals: u0
+      }
+    )
+    
+    (map-set user-referral-data tx-sender
+      (merge (default-to {referral-code-id: none, referred-by: none, total-earned: u0, referrals-made: u0}
+                         (map-get? user-referral-data tx-sender))
+             {referred-by: (some referrer)})
+    )
+    
+    (map-set referral-codes referral-code-id
+      (merge referral-code {
+        referrals-count: (+ (get referrals-count referral-code) u1),
+        total-rewards: (+ (get total-rewards referral-code) referral-reward)
+      })
+    )
+    
+    (process-referral-reward referrer referral-reward)
+    (update-revenue plan-id discounted-price)
+    (var-set total-subscribers (+ (var-get total-subscribers) u1))
+    (var-set contract-balance (+ (var-get contract-balance) (- discounted-price referral-reward)))
+    
+    (ok {
+      plan-id: plan-id,
+      expires-at: (+ current-time plan-duration),
+      auto-renew: auto-renew,
+      discount-applied: discount,
+      referrer: referrer
+    })
+  )
+)
+
+(define-public (create-referral-code)
+  (let ((current-time (get-block-time))
+        (referral-id (var-get next-referral-id))
+        (existing-data (map-get? user-referral-data tx-sender))
+        (code-hash (generate-referral-hash tx-sender current-time)))
+    
+    (asserts! (match existing-data
+                some-data (is-none (get referral-code-id some-data))
+                true) ERR_REFERRAL_CODE_EXISTS)
+    
+    (map-set referral-codes referral-id
+      {
+        referrer: tx-sender,
+        code-hash: code-hash,
+        referrals-count: u0,
+        total-rewards: u0,
+        created-at: current-time
+      }
+    )
+    
+    (map-set user-referral-data tx-sender
+      (merge (default-to {referral-code-id: none, referred-by: none, total-earned: u0, referrals-made: u0}
+                         existing-data)
+             {referral-code-id: (some referral-id)})
+    )
+    
+    (var-set next-referral-id (+ referral-id u1))
+    
+    (ok {
+      referral-code-id: referral-id,
+      code-hash: code-hash
     })
   )
 )
@@ -265,8 +421,41 @@
   {
     total-subscribers: (var-get total-subscribers),
     contract-balance: (var-get contract-balance),
-    auto-renewal-enabled: (var-get auto-renewal-enabled)
+    auto-renewal-enabled: (var-get auto-renewal-enabled),
+    total-referral-rewards: (var-get total-referral-rewards),
+    next-referral-id: (var-get next-referral-id)
   }
+)
+
+(define-read-only (get-referral-code (referral-code-id uint))
+  (map-get? referral-codes referral-code-id)
+)
+
+(define-read-only (get-user-referral-data (user principal))
+  (map-get? user-referral-data user)
+)
+
+(define-read-only (get-referral-stats (user principal))
+  (match (map-get? user-referral-data user)
+    data (some {
+      referral-code-id: (get referral-code-id data),
+      total-earned: (get total-earned data),
+      referrals-made: (get referrals-made data),
+      referred-by: (get referred-by data)
+    })
+    none
+  )
+)
+
+(define-read-only (calculate-referral-discount (plan-id uint))
+  (let ((plan-price (get-plan-price plan-id)))
+    {
+      original-price: plan-price,
+      discount-amount: (calculate-discount plan-price),
+      discounted-price: (- plan-price (calculate-discount plan-price)),
+      referrer-reward: (calculate-referral-reward plan-price)
+    }
+  )
 )
 
 (define-read-only (check-access (user principal) (feature (string-ascii 30)))
