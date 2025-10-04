@@ -10,6 +10,10 @@
 (define-constant ERR_INVALID_REFERRAL_CODE (err u108))
 (define-constant ERR_SELF_REFERRAL (err u109))
 (define-constant ERR_REFERRAL_CODE_EXISTS (err u110))
+(define-constant ERR_GIFT_NOT_FOUND (err u111))
+(define-constant ERR_GIFT_EXPIRED (err u112))
+(define-constant ERR_GIFT_ALREADY_CLAIMED (err u113))
+(define-constant ERR_NOT_GIFT_SENDER (err u114))
 
 (define-constant PLAN_BASIC u1)
 (define-constant PLAN_PREMIUM u2)
@@ -26,11 +30,16 @@
 (define-constant REFERRAL_DISCOUNT_PERCENT u20)
 (define-constant REFERRAL_REWARD_PERCENT u10)
 
+(define-constant GIFT_EXPIRY_DURATION u864000)
+
 (define-data-var total-subscribers uint u0)
 (define-data-var contract-balance uint u0)
 (define-data-var auto-renewal-enabled bool true)
 (define-data-var next-referral-id uint u1)
 (define-data-var total-referral-rewards uint u0)
+(define-data-var next-gift-id uint u1)
+(define-data-var total-gifts-sent uint u0)
+(define-data-var total-gifts-claimed uint u0)
 
 (define-map subscription-plans
   uint
@@ -89,6 +98,31 @@
     user: principal,
     referrals: uint,
     rewards: uint
+  }
+)
+
+(define-map gift-subscriptions
+  uint
+  {
+    sender: principal,
+    recipient: (optional principal),
+    plan-id: uint,
+    amount-paid: uint,
+    created-at: uint,
+    expires-at: uint,
+    claimed: bool,
+    claimed-at: (optional uint),
+    message: (string-utf8 100)
+  }
+)
+
+(define-map user-gift-stats
+  principal
+  {
+    gifts-sent: uint,
+    gifts-received: uint,
+    total-spent: uint,
+    total-received-value: uint
   }
 )
 
@@ -169,6 +203,32 @@
       })
     )
     (var-set total-referral-rewards (+ (var-get total-referral-rewards) reward-amount))
+  )
+)
+
+(define-private (update-gift-stats-sender (sender principal) (amount uint))
+  (let ((current-stats (default-to 
+                         {gifts-sent: u0, gifts-received: u0, total-spent: u0, total-received-value: u0}
+                         (map-get? user-gift-stats sender))))
+    (map-set user-gift-stats sender
+      (merge current-stats {
+        gifts-sent: (+ (get gifts-sent current-stats) u1),
+        total-spent: (+ (get total-spent current-stats) amount)
+      })
+    )
+  )
+)
+
+(define-private (update-gift-stats-recipient (recipient principal) (amount uint))
+  (let ((current-stats (default-to 
+                         {gifts-sent: u0, gifts-received: u0, total-spent: u0, total-received-value: u0}
+                         (map-get? user-gift-stats recipient))))
+    (map-set user-gift-stats recipient
+      (merge current-stats {
+        gifts-received: (+ (get gifts-received current-stats) u1),
+        total-received-value: (+ (get total-received-value current-stats) amount)
+      })
+    )
   )
 )
 
@@ -331,6 +391,107 @@
   )
 )
 
+(define-public (gift-subscription (plan-id uint) (recipient (optional principal)) (message (string-utf8 100)))
+  (let ((plan-price (get-plan-price plan-id))
+        (current-time (get-block-time))
+        (gift-id (var-get next-gift-id))
+        (expiry-time (+ current-time GIFT_EXPIRY_DURATION)))
+    
+    (asserts! (is-valid-plan plan-id) ERR_INVALID_PLAN)
+    (asserts! (> plan-price u0) ERR_INVALID_AMOUNT)
+    
+    (try! (stx-transfer? plan-price tx-sender (as-contract tx-sender)))
+    
+    (map-set gift-subscriptions gift-id
+      {
+        sender: tx-sender,
+        recipient: recipient,
+        plan-id: plan-id,
+        amount-paid: plan-price,
+        created-at: current-time,
+        expires-at: expiry-time,
+        claimed: false,
+        claimed-at: none,
+        message: message
+      }
+    )
+    
+    (update-gift-stats-sender tx-sender plan-price)
+    (var-set next-gift-id (+ gift-id u1))
+    (var-set total-gifts-sent (+ (var-get total-gifts-sent) u1))
+    (var-set contract-balance (+ (var-get contract-balance) plan-price))
+    
+    (ok {
+      gift-id: gift-id,
+      expires-at: expiry-time,
+      plan-id: plan-id
+    })
+  )
+)
+
+(define-public (claim-gift-subscription (gift-id uint))
+  (let ((gift (unwrap! (map-get? gift-subscriptions gift-id) ERR_GIFT_NOT_FOUND))
+        (current-time (get-block-time))
+        (plan-id (get plan-id gift))
+        (plan-duration (get-plan-duration plan-id))
+        (existing-subscription (map-get? user-subscriptions tx-sender)))
+    
+    (asserts! (not (get claimed gift)) ERR_GIFT_ALREADY_CLAIMED)
+    (asserts! (<= current-time (get expires-at gift)) ERR_GIFT_EXPIRED)
+    (asserts! (is-none existing-subscription) ERR_ALREADY_SUBSCRIBED)
+    (asserts! (match (get recipient gift)
+                some-recipient (is-eq tx-sender some-recipient)
+                true) ERR_NOT_AUTHORIZED)
+    
+    (map-set gift-subscriptions gift-id
+      (merge gift {
+        claimed: true,
+        claimed-at: (some current-time),
+        recipient: (some tx-sender)
+      })
+    )
+    
+    (map-set user-subscriptions tx-sender
+      {
+        plan-id: plan-id,
+        start-time: current-time,
+        end-time: (+ current-time plan-duration),
+        auto-renew: false,
+        total-renewals: u0
+      }
+    )
+    
+    (update-gift-stats-recipient tx-sender (get amount-paid gift))
+    (update-revenue plan-id (get amount-paid gift))
+    (var-set total-subscribers (+ (var-get total-subscribers) u1))
+    (var-set total-gifts-claimed (+ (var-get total-gifts-claimed) u1))
+    
+    (ok {
+      plan-id: plan-id,
+      expires-at: (+ current-time plan-duration),
+      gifted-by: (get sender gift)
+    })
+  )
+)
+
+(define-public (cancel-gift-subscription (gift-id uint))
+  (let ((gift (unwrap! (map-get? gift-subscriptions gift-id) ERR_GIFT_NOT_FOUND))
+        (current-time (get-block-time))
+        (refund-amount (get amount-paid gift)))
+    
+    (asserts! (is-eq tx-sender (get sender gift)) ERR_NOT_GIFT_SENDER)
+    (asserts! (not (get claimed gift)) ERR_GIFT_ALREADY_CLAIMED)
+    (asserts! (> current-time (get expires-at gift)) ERR_SUBSCRIPTION_EXPIRED)
+    
+    (try! (as-contract (stx-transfer? refund-amount tx-sender (get sender gift))))
+    
+    (map-delete gift-subscriptions gift-id)
+    (var-set contract-balance (- (var-get contract-balance) refund-amount))
+    
+    (ok refund-amount)
+  )
+)
+
 (define-public (renew-subscription)
   (let ((subscription (unwrap! (map-get? user-subscriptions tx-sender) ERR_NOT_SUBSCRIBED))
         (plan-id (get plan-id subscription))
@@ -423,8 +584,36 @@
     contract-balance: (var-get contract-balance),
     auto-renewal-enabled: (var-get auto-renewal-enabled),
     total-referral-rewards: (var-get total-referral-rewards),
-    next-referral-id: (var-get next-referral-id)
+    next-referral-id: (var-get next-referral-id),
+    total-gifts-sent: (var-get total-gifts-sent),
+    total-gifts-claimed: (var-get total-gifts-claimed),
+    next-gift-id: (var-get next-gift-id)
   }
+)
+
+(define-read-only (get-gift-details (gift-id uint))
+  (map-get? gift-subscriptions gift-id)
+)
+
+(define-read-only (get-user-gift-stats (user principal))
+  (map-get? user-gift-stats user)
+)
+
+(define-read-only (check-gift-validity (gift-id uint))
+  (match (map-get? gift-subscriptions gift-id)
+    gift {
+      exists: true,
+      claimed: (get claimed gift),
+      expired: (> (get-block-time) (get expires-at gift)),
+      can-claim: (and (not (get claimed gift)) (<= (get-block-time) (get expires-at gift)))
+    }
+    {
+      exists: false,
+      claimed: false,
+      expired: false,
+      can-claim: false
+    }
+  )
 )
 
 (define-read-only (get-referral-code (referral-code-id uint))
