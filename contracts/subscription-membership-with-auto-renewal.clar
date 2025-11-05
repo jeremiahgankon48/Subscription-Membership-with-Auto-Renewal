@@ -636,6 +636,33 @@
   )
 )
 
+(define-read-only (get-user-profile (user principal))
+  (let ((sub (map-get? user-subscriptions user))
+       (ref (map-get? user-referral-data user))
+       (gifts (map-get? user-gift-stats user))
+       (plan (match sub
+               s (map-get? subscription-plans (get plan-id s))
+               none)))
+    {
+      has-subscription: (is-some sub),
+      plan-id: (match sub s (get plan-id s) u0),
+      plan-name: (match plan p (some (get name p)) none),
+      expires-at: (match sub s (get end-time s) u0),
+      auto-renew: (match sub s (get auto-renew s) false),
+      is-active: (match sub s (>= (get end-time s) (get-block-time)) false),
+      renewals: (match sub s (get total-renewals s) u0),
+      referral-code-id: (match ref r (get referral-code-id r) none),
+      rewards-earned: (match ref r (get total-earned r) u0),
+      referrals-made: (match ref r (get referrals-made r) u0),
+      referred-by: (match ref r (get referred-by r) none),
+      gifts-sent: (match gifts g (get gifts-sent g) u0),
+      gifts-received: (match gifts g (get gifts-received g) u0),
+      total-spent: (match gifts g (get total-spent g) u0),
+      total-received-value: (match gifts g (get total-received-value g) u0)
+    }
+  )
+)
+
 (define-read-only (calculate-referral-discount (plan-id uint))
   (let ((plan-price (get-plan-price plan-id)))
     {
