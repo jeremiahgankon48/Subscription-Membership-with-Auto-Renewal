@@ -704,3 +704,35 @@
     (ok enabled)
   )
 )
+
+(define-constant ERR_AUTO_RENEW_DISABLED (err u115))
+
+(define-public (renew-for (user principal))
+  (let ((subscription (unwrap! (map-get? user-subscriptions user) ERR_NOT_SUBSCRIBED))
+        (plan-id (get plan-id subscription))
+        (plan-price (get-plan-price plan-id))
+        (plan-duration (get-plan-duration plan-id))
+        (current-time (get-block-time))
+        (end-time (get end-time subscription)))
+    (asserts! (var-get auto-renewal-enabled) ERR_AUTO_RENEW_DISABLED)
+    (asserts! (get auto-renew subscription) ERR_NOT_AUTHORIZED)
+    (asserts! (>= current-time (- end-time u86400)) ERR_SUBSCRIPTION_EXPIRED)
+    (try! (stx-transfer? plan-price tx-sender (as-contract tx-sender)))
+    (map-set user-subscriptions user
+      {
+        plan-id: plan-id,
+        start-time: end-time,
+        end-time: (+ end-time plan-duration),
+        auto-renew: (get auto-renew subscription),
+        total-renewals: (+ (get total-renewals subscription) u1)
+      }
+    )
+    (update-revenue plan-id plan-price)
+    (var-set contract-balance (+ (var-get contract-balance) plan-price))
+    (ok {
+      renewed-user: user,
+      renewed-until: (+ end-time plan-duration),
+      renewal-count: (+ (get total-renewals subscription) u1)
+    })
+  )
+)
