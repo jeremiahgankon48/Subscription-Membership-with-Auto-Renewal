@@ -736,3 +736,49 @@
     })
   )
 )
+
+(define-public (upgrade-subscription (new-plan-id uint))
+  (let ((subscription (unwrap! (map-get? user-subscriptions tx-sender) ERR_NOT_SUBSCRIBED))
+        (current-plan-id (get plan-id subscription))
+        (current-end-time (get end-time subscription))
+        (current-time (get-block-time))
+        (current-plan-price (get-plan-price current-plan-id))
+        (current-plan-duration (get-plan-duration current-plan-id))
+        (new-plan-price (get-plan-price new-plan-id))
+        (new-plan-duration (get-plan-duration new-plan-id)))
+    
+    (asserts! (> current-end-time current-time) ERR_SUBSCRIPTION_EXPIRED)
+    (asserts! (is-valid-plan new-plan-id) ERR_INVALID_PLAN)
+    (asserts! (not (is-eq current-plan-id new-plan-id)) ERR_INVALID_PLAN)
+    (asserts! (> current-plan-duration u0) ERR_INVALID_PLAN)
+    
+    (let ((remaining-time (- current-end-time current-time))
+          (prorated-credit (/ (* current-plan-price remaining-time) current-plan-duration))
+          (upgrade-cost (if (> new-plan-price prorated-credit)
+                          (- new-plan-price prorated-credit)
+                          u0)))
+      
+      (try! (stx-transfer? upgrade-cost tx-sender (as-contract tx-sender)))
+      
+      (map-set user-subscriptions tx-sender
+        {
+          plan-id: new-plan-id,
+          start-time: current-time,
+          end-time: (+ current-time new-plan-duration),
+          auto-renew: (get auto-renew subscription),
+          total-renewals: (get total-renewals subscription)
+        }
+      )
+      
+      (update-revenue new-plan-id upgrade-cost)
+      (var-set contract-balance (+ (var-get contract-balance) upgrade-cost))
+      
+      (ok {
+        old-plan-id: current-plan-id,
+        new-plan-id: new-plan-id,
+        cost: upgrade-cost,
+        expires-at: (+ current-time new-plan-duration)
+      })
+    )
+  )
+)
